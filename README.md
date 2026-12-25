@@ -147,7 +147,7 @@ Notes on `--pre-toc`:
 
 Precedence rules:
 
-- CLI options override manifest options where applicable (e.g., `--toc`, `--toc-outline`, `-f`).
+- CLI options override manifest options where applicable (e.g., `--toc`, `--toc-outline`, `-f`), in both directions: `--no-toc`, `--no-toc-outline` and `--no-force` turn off what a manifest turned on.
 - The output path can come from CLI or manifest; CLI takes precedence.
 
 ### Alternative: a PowerShell function instead of installing
@@ -163,7 +163,7 @@ only.
 Your profile is a script that runs each time a new PowerShell session starts.
 
 ```ps
-ni -Type File -Force $PROFILE
+if (!(Test-Path $PROFILE)) { ni -Type File -Force $PROFILE }   # keeps an existing profile
 notepad $PROFILE
 ```
 
@@ -173,12 +173,14 @@ Paste this into the profile file, adjusting the path to where your project is lo
 
 ```ps
 function pdfmerge {
-    param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Arguments)
     $proj   = "PATH_TO_PROJECT\PDF-merge-n-mark"
     $script = "$proj\merge_pdf.py"
-    uv run --project $proj python $script @Arguments
+    uv run --project $proj python $script @args
 }
 ```
+
+Do not add a `param(...)` block: PowerShell would then claim short flags such as
+`-o` for itself.
 
 Save and close the file.
 
@@ -284,6 +286,8 @@ JSON:
 - `toc` (bool): Include this item in the ToC (defaults to true; if `pre_toc: true`, defaults to false). Must be a boolean here: the object form belongs to the top-level `toc` key.
 - `outline` (bool): Include this item in the outline (defaults to true).
 
+True/false values must not be quoted: `toc: "false"` is an error, not a "no".
+
 ### Global keys (object-style manifest)
 
 - `output`/`out` (string): Output PDF path.
@@ -299,11 +303,16 @@ JSON:
 - Pre-ToC files are inserted first, in order. By default they are not listed in the ToC and they get a top-level outline label.
 - Default pre-ToC behavior: pre-ToC items are omitted from the ToC unless `toc: true` is set for that item; they still receive an outline label unless `outline: false`.
 - The ToC (if enabled) is inserted immediately after pre-ToC items and before normal files. It’s a single page with clickable links to included items.
+- ToC titles that the standard font cannot draw (Cyrillic, Greek, Chinese, ...) use a font installed on your computer, or the PDF viewer's own for Chinese, Japanese and Korean. If none fits, a warning names the titles affected. Right-to-left and other scripts that need letter shaping may not display correctly.
 - The ToC is exactly one page, so it holds a limited number of entries (40 on US Letter). Asking for more is an error rather than a silent truncation; exclude entries with `toc: false` to fit.
 - ToC page numbers are 1-based; pre-ToC entries (when included) count from 1; normal entries account for pre-ToC pages + the ToC page.
 - A top-level outline label is created per input (unless excluded), and each input’s original outline is preserved under that label with original view/fit behavior (`/XYZ`, `/FitH`, `/FitV`, `/FitR`, `/Fit`, `/FitB`, `/FitBH`, `/FitBV`). These newly created top-level labels start collapsed by default so you can expand only the sections you need.
+- Every bookmark of an input is kept. Bookmarks that open a website or another file still do.
+- Links inside an input keep pointing inside that input, even when several inputs use the same internal names.
+- Form fields stay fillable. When two inputs use the same field name, the later one is renamed (`name` becomes `name_2`) so filling in one does not change the other. Digital signatures are removed with a warning, because merging always invalidates them.
+- The output is replaced only once the new file is completely written, so a failed merge leaves the previous one intact.
 - The ToC itself can have a top-level outline entry when `toc.outline: true` (or CLI `--toc-outline`).
-- Encrypted PDFs: the tool attempts to open them with an empty password; if that fails, you’ll get an error.
+- Encrypted PDFs: files that open without a password (including AES-encrypted ones) are merged; the output is not encrypted. If a password is needed, you’ll get an error.
 - Precedence: CLI flags override manifest values.
 
 ## Examples
@@ -353,7 +362,7 @@ files:
 ## CLI vs Manifest: What goes where?
 
 - CLI (global/document-level):
-  - `-o/--output`, `-f/--force`, `--toc`, `--toc-outline`, `--pre-toc` (repeat per file)
+  - `-o/--output`, `-f/--force`, `--toc`, `--toc-outline`, `--pre-toc` (repeat per file); `--no-force`, `--no-toc` and `--no-toc-outline` override a manifest
 - Manifest (document + per-file):
   - Global: `output`/`out`, `overwrite`, `toc` (bool or object with `enabled/include` and `outline`)
   - Per-file: `file`, `label`, `pre_toc`, `toc`, `outline`

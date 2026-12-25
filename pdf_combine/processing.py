@@ -3,7 +3,15 @@ from __future__ import annotations
 from typing import Any, Iterable, cast
 
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import Fit, NameObject, NumberObject, TreeObject
+from pypdf.generic import (
+    DictionaryObject,
+    Fit,
+    NameObject,
+    NumberObject,
+    TreeObject,
+)
+
+from pdf_combine.forms import import_form_fields
 
 
 def _normalize_fit_args(fit: str, raw_args: list[Any]) -> tuple[Any, ...]:
@@ -30,13 +38,29 @@ def _normalize_fit_args(fit: str, raw_args: list[Any]) -> tuple[Any, ...]:
     return tuple(vals)
 
 
+def _page_index(reader: PdfReader, target: Any) -> int | None:
+    """0-based index of the page a destination names, or None if there is none.
+
+    Destinations normally reference the page object, but some producers write
+    the page's index instead.
+    """
+    if hasattr(target, "get_object"):
+        target = target.get_object()
+    if isinstance(target, int):
+        return int(target) if 0 <= target < len(reader.pages) else None
+    try:
+        return reader.get_page_number(target)
+    except Exception:
+        return None
+
+
 def _parse_dest_array(
     reader: PdfReader, dest: list[Any]
 ) -> tuple[int | None, str | None, tuple[Any, ...] | None]:
     try:
         if dest:
             page_ref: Any = dest[0]
-            page_idx: int | None = reader.get_page_number(page_ref)
+            page_idx = _page_index(reader, page_ref)
             fit: str = str(dest[1]) if len(dest) >= 2 else "/Fit"
             raw_args: list[Any] = list(dest[2:]) if len(dest) > 2 else []
             fit_args = _normalize_fit_args(fit, raw_args)
@@ -107,10 +131,7 @@ def _resolve_target(
 
     # 2.5) Explicit dict-based destination using /Type and positional keys
     if "/Type" in d and "/Page" in d:
-        try:
-            page_idx = reader.get_page_number(d["/Page"])  # type: ignore[arg-type]
-        except Exception:
-            page_idx = None
+        page_idx = _page_index(reader, d["/Page"])
         fit_name = str(d.get("/Type", "/Fit"))
         if fit_name == "/XYZ":
             args_list: list[Any] = [d.get("/Left"), d.get("/Top"), d.get("/Zoom")]
@@ -134,11 +155,7 @@ def _resolve_target(
 
     # 3) Fallback /Page
     if "/Page" in d:
-        try:
-            idx = reader.get_page_number(d["/Page"])  # type: ignore[arg-type]
-            return idx, "/Fit", ()
-        except Exception:
-            pass
+        return _page_index(reader, d["/Page"]), "/Fit", ()
 
     return None, None, None
 
@@ -223,72 +240,19 @@ def update_outline_counts(writer: PdfWriter) -> None:
     _recalculate_counts(root_obj)
 
 
-# --- Footnote filtering helpers ---
-def _extract_top_from_fit(
-    fit: str | None, fit_args: tuple[Any, ...] | None
-) -> float | None:
-    """Extract a Top Y position from fit args when available.
-    Coordinates are in points from the bottom-left origin (PDF default).
+# --- Outline copying ---
+def _copy_action(source: Any, item_ref: Any, writer: PdfWriter) -> None:
+    """Give a copied outline item its original non-page action, if it had one.
+
+    An item can open a website or another file instead of a page. In-document
+    jumps are left out: one that reaches this point has a target that does not
+    exist, and an item without a target is valid (PDF 32000-1 12.3.3).
     """
-    if not fit:
-        return None
-    try:
-        if fit == "/XYZ":
-            # (left, top, zoom)
-            if fit_args and len(fit_args) >= 2 and fit_args[1] is not None:
-                return float(fit_args[1])
-        if fit in ("/FitH", "/FitBH"):
-            # (top)
-            if fit_args and len(fit_args) >= 1 and fit_args[0] is not None:
-                return float(fit_args[0])
-        if fit == "/FitR":
-            # (left, bottom, right, top)
-            if fit_args and len(fit_args) >= 4 and fit_args[3] is not None:
-                return float(fit_args[3])
-    except Exception:
-        return None
-    return None
-
-
-def _is_footnote_title(title: str) -> bool:
-    s = title.strip()
-    if not s:
-        return False
-    # Common footnote-like title patterns
-    if s.lower().startswith("footnote"):
-        return True
-    # Pure numeric (e.g., "1", "12")
-    if s.isdigit():
-        return True
-    # Bracketed numeric (e.g., "[1]")
-    if s.startswith("[") and s.endswith("]") and s[1:-1].isdigit():
-        return True
-    # Very short numeric-like labels (<= 3 chars) are likely footnote markers
-    if len(s) <= 3 and all(ch.isdigit() for ch in s):
-        return True
-    return False
-
-
-def _is_footnote_entry(
-    title: str, fit: str | None, fit_args: tuple[Any, ...] | None
-) -> bool:
-    """Heuristic to detect and exclude footnote outline entries.
-
-    Exclude if:
-    - Title matches common footnote patterns, OR
-    - The destination "top" is near the bottom of the page (<= 150pt) and the title looks like a numeric marker
-    """
-    if _is_footnote_title(title):
-        return True
-    top = _extract_top_from_fit(fit, fit_args)
-    s = title.strip()
-    if (
-        top is not None
-        and top <= 150.0
-        and (s.isdigit() or (s.startswith("[") and s.endswith("]")))
-    ):
-        return True
-    return False
+    raw: Any = getattr(source, "node", None)
+    action: Any = raw.get("/A") if isinstance(raw, dict) else None
+    action = action.get_object() if action is not None else None
+    if isinstance(action, DictionaryObject) and action.get("/S") != "/GoTo":
+        item_ref.get_object()[NameObject("/A")] = action.clone(writer)
 
 
 def _recreate_outline_under_parent(
@@ -297,7 +261,6 @@ def _recreate_outline_under_parent(
     writer: PdfWriter,
     parent: Any,
     page_offset: int = 0,
-    skip_footnotes: bool = True,
 ) -> None:
     # Normalize to list of nodes
     try:
@@ -311,33 +274,20 @@ def _recreate_outline_under_parent(
         nodes = [cast(Any, outline)]
 
     last_created: Any = None
-    skip_next_children = False
 
     for node in nodes:
         if isinstance(node, list):
-            # A list immediately follows the node it belongs to (its
-            # children). If that node was itself dropped, its children must
-            # be dropped too, not reparented onto the previous surviving
-            # sibling.
-            if skip_next_children:
-                skip_next_children = False
-                continue
+            # A list immediately follows the node it belongs to (its children).
             if last_created is not None:
                 _recreate_outline_under_parent(
-                    reader, node, writer, last_created, page_offset, skip_footnotes
+                    reader, node, writer, last_created, page_offset
                 )
             continue
-
-        skip_next_children = False
 
         if isinstance(node, dict):
             node_dict = cast(dict[str, Any], node)
             title = str(node_dict.get("/Title", "Untitled"))
             idx, fit, fit_args = _resolve_target(reader, node_dict)
-            # Skip footnote-like entries
-            if skip_footnotes and _is_footnote_entry(title, fit, fit_args):
-                skip_next_children = True
-                continue
             if idx is not None:
                 last_created = writer.add_outline_item(
                     title=title,
@@ -349,10 +299,11 @@ def _recreate_outline_under_parent(
             else:
                 last_created = writer.add_outline_item(
                     title=title,
-                    page_number=0,
+                    page_number=None,
                     parent=parent,
                     is_open=is_outline_node_open(node),
                 )
+                _copy_action(node, last_created, writer)
         else:
             # Fallback object-like node
             node_any = node
@@ -375,10 +326,6 @@ def _recreate_outline_under_parent(
                     else []
                 ),
             )
-            # Skip footnote-like entries
-            if skip_footnotes and _is_footnote_entry(str(title), fit2, fit_args2):
-                skip_next_children = True
-                continue
             if idx2 is not None:
                 last_created = writer.add_outline_item(
                     title=str(title),
@@ -390,10 +337,11 @@ def _recreate_outline_under_parent(
             else:
                 last_created = writer.add_outline_item(
                     title=str(title),
-                    page_number=0,
+                    page_number=None,
                     parent=parent,
                     is_open=is_outline_node_open(node),
                 )
+                _copy_action(node, last_created, writer)
 
 
 def _source_outline(reader: PdfReader) -> Any:
@@ -412,28 +360,24 @@ def import_outline_from_reader(
     writer: PdfWriter,
     page_offset: int = 0,
     parent: Any = None,
-    skip_footnotes: bool = False,
 ) -> None:
     """Copy ``reader``'s outline into ``writer``, shifted by ``page_offset``.
 
-    Destinations keep their original fit type and arguments, and each node
-    keeps its expanded/collapsed state. ``skip_footnotes`` defaults to False
-    here: callers merging an already-processed document must not re-apply the
-    footnote heuristic, or a top-level label that merely looks numeric (say a
-    file named ``12.pdf``) would be dropped.
+    Every entry is kept, whatever its title. Destinations keep their original
+    fit type and arguments, and each node keeps its expanded/collapsed state.
     """
     outline = _source_outline(reader)
     if not outline:
         return
-    _recreate_outline_under_parent(
-        reader, outline, writer, parent, page_offset, skip_footnotes
-    )
+    _recreate_outline_under_parent(reader, outline, writer, parent, page_offset)
 
 
-def rebuild_outline_under_parent(reader: PdfReader, label: str) -> PdfWriter:
+def rebuild_outline_under_parent(
+    reader: PdfReader, label: str
+) -> tuple[PdfWriter, list[str]]:
     """
     Given a source document (reader) and a label, return a new PdfWriter where:
-    - All pages from the reader are copied into the writer
+    - All pages and form fields from the reader are copied into the writer
     - A new top-level outline item with the given label is created
     - The original outline (with exact fit types and args like XYZ left/top/zoom) is recreated under that top-level item
 
@@ -442,13 +386,15 @@ def rebuild_outline_under_parent(reader: PdfReader, label: str) -> PdfWriter:
         label: str - the name of the new top-level outline item
 
     Returns:
-        PdfWriter - a writer containing copied pages and rebuilt outline under the top-level label
+        A writer containing copied pages and rebuilt outline under the top-level label,
+        and warnings about form content that could not be copied
     """
     writer = PdfWriter()
 
     # Copy all pages
     for page in reader.pages:
         writer.add_page(page)
+    warnings = import_form_fields(reader, writer)
 
     # Top-level outline for this document
     parent = writer.add_outline_item(
@@ -462,7 +408,7 @@ def rebuild_outline_under_parent(reader: PdfReader, label: str) -> PdfWriter:
     outline = _source_outline(reader)
     if outline:
         _recreate_outline_under_parent(
-            reader, outline, writer, parent, page_offset=0, skip_footnotes=True
+            reader, outline, writer, parent, page_offset=0
         )
 
     # /%is_open% is stripped when pypdf serializes the document, so the
@@ -470,4 +416,4 @@ def rebuild_outline_under_parent(reader: PdfReader, label: str) -> PdfWriter:
     # /Count. Recompute it here so callers can re-read this writer's output.
     update_outline_counts(writer)
 
-    return writer
+    return writer, warnings

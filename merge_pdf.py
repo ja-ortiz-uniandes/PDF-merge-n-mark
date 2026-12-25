@@ -6,16 +6,21 @@ import argparse
 import io
 import json
 import os
+import shutil
 import sys
+import unicodedata
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Sequence, TypedDict
 
 import yaml  # type: ignore[import-not-found]
 from pypdf import PdfReader, PdfWriter
 from pypdf.annotations import Link  # type: ignore[import-not-found]
-from pypdf.errors import PyPdfError  # type: ignore[import-not-found]
+from pypdf.errors import DependencyError, PyPdfError  # type: ignore[import-not-found]
 from pypdf.generic import Fit  # type: ignore[import-not-found]
 
+from pdf_combine.forms import import_form_fields
+from pdf_combine.links import pin_link_targets
 from pdf_combine.marking import installed_version, is_our_output, stamp_output
 from pdf_combine.naming import sort_like_explorer
 from pdf_combine.updates import notify_if_outdated
@@ -29,6 +34,8 @@ from pdf_combine.processing import (
 try:
     from reportlab.lib.pagesizes import letter  # type: ignore[import-not-found]
     from reportlab.pdfgen import canvas  # type: ignore[import-not-found]
+
+    from pdf_combine.fonts import font_for
 except ModuleNotFoundError:
     letter = None  # type: ignore[assignment]
     canvas = None  # type: ignore[assignment]
@@ -93,6 +100,24 @@ def _item_title(item: InputItem) -> str:
     return str(item["label"] or item["path"].stem)
 
 
+def _warn(message: str) -> None:
+    print(f"pdfmerge: warning: {message}", file=sys.stderr)
+
+
+def _manifest_bool(mapping: dict[str, Any], key: str, where: str) -> bool | None:
+    """Read an optional true/false manifest value; None when absent or null.
+
+    Anything else is an error. ``toc: "false"`` is a non-empty string, which
+    Python considers true: the opposite of what was written.
+    """
+    value = mapping.get(key)
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError(
+        f"'{key}' must be true or false without quotes, got {value!r} ({where})."
+    )
+
+
 def _load_manifest(path: Path) -> ManifestResult:
     """
     Manifest format:
@@ -105,7 +130,7 @@ def _load_manifest(path: Path) -> ManifestResult:
     if not path.is_file():
         raise FileNotFoundError(f"Manifest not found: {path}")
 
-    text: str = path.read_text(encoding="utf-8")
+    text: str = path.read_text(encoding="utf-8-sig")  # tolerates a Windows BOM
     data: Any
     if path.suffix.lower() == ".json":
         data = json.loads(text)
@@ -135,26 +160,24 @@ def _load_manifest(path: Path) -> ManifestResult:
         out_str = data.get("output") or data.get("out")
         if isinstance(out_str, str):
             manifest_output = _normalize_paths([out_str], base=base_dir)[0]
-        ow = data.get("overwrite")
-        if isinstance(ow, bool):
-            manifest_overwrite = ow
+        elif out_str is not None:
+            raise ValueError(f"'output' must be a file path, got {out_str!r}.")
+        manifest_overwrite = _manifest_bool(data, "overwrite", "top level")
         toc_val = data.get("toc")
-        if isinstance(toc_val, bool):
-            manifest_toc = toc_val
-        elif isinstance(toc_val, dict):
+        if isinstance(toc_val, dict):
             # Support: toc: { enabled?: bool, include?: bool, outline?: bool }
-            en = toc_val.get("enabled")
-            inc = toc_val.get("include")
-            if isinstance(en, bool):
+            en = _manifest_bool(toc_val, "enabled", "top-level toc")
+            inc = _manifest_bool(toc_val, "include", "top-level toc")
+            if en is not None:
                 manifest_toc = en
-            elif isinstance(inc, bool):
+            elif inc is not None:
                 manifest_toc = inc
             else:
                 # If toc object present with no explicit enabled/include, assume enabled
                 manifest_toc = True
-            ol = toc_val.get("outline")
-            if isinstance(ol, bool):
-                manifest_toc_outline = ol
+            manifest_toc_outline = _manifest_bool(toc_val, "outline", "top-level toc")
+        else:
+            manifest_toc = _manifest_bool(data, "toc", "top level")
         # Files array
         if isinstance(data.get("files"), list):
             files_data = data.get("files")
@@ -186,34 +209,29 @@ def _load_manifest(path: Path) -> ManifestResult:
             else:
                 raise ValueError("'bookmark' must be a string when provided.")
         # Optional flags
-        pre_toc_val: bool = bool(item.get("pre_toc", False))
-        # Inclusion flags: now named 'toc' and 'outline'; also accept legacy keys
-        # Defaults: outline True; toc True unless pre_toc then False by default
-        if "outline" in item:
-            outline_val: bool = bool(item.get("outline"))
-        elif "in_outline" in item:
-            outline_val = bool(item.get("in_outline"))
-        elif "outline_exclude" in item:
-            outline_val = not bool(item.get("outline_exclude"))
-        else:
-            outline_val = True
+        if isinstance(item.get("toc"), dict):
+            raise ValueError(
+                "Per-file 'toc' must be a boolean; the object form "
+                "({enabled, include, outline}) is only valid at the top level "
+                f"of the manifest. Offending entry: {item['file']}"
+            )
 
-        toc_explicit_val = True
-        if "toc" in item:
-            if isinstance(item.get("toc"), dict):
-                raise ValueError(
-                    "Per-file 'toc' must be a boolean; the object form "
-                    "({enabled, include, outline}) is only valid at the top level "
-                    f"of the manifest. Offending entry: {item['file']}"
-                )
-            toc_item_val: bool = bool(item.get("toc"))
-        elif "in_toc" in item:
-            toc_item_val = bool(item.get("in_toc"))
-        elif "toc_exclude" in item:
-            toc_item_val = not bool(item.get("toc_exclude"))
-        else:
-            toc_item_val = not pre_toc_val  # True normally; False for pre_toc
-            toc_explicit_val = False
+        def flag(key: str, legacy: str, legacy_exclude: str) -> bool | None:
+            """An inclusion flag under its current name or a legacy one."""
+            where = f"entry {item['file']}"
+            for name in (key, legacy):
+                if name in item:
+                    return _manifest_bool(item, name, where)
+            excluded = _manifest_bool(item, legacy_exclude, where)
+            return None if excluded is None else not excluded
+
+        pre_toc_val = bool(_manifest_bool(item, "pre_toc", f"entry {item['file']}"))
+        # Defaults: outline True; toc True unless pre_toc then False by default
+        outline_flag = flag("outline", "in_outline", "outline_exclude")
+        outline_val = True if outline_flag is None else outline_flag
+        toc_flag = flag("toc", "in_toc", "toc_exclude")
+        toc_explicit_val = toc_flag is not None
+        toc_item_val = (not pre_toc_val) if toc_flag is None else toc_flag
         items.append(
             {
                 "path": normalized_path,
@@ -414,6 +432,8 @@ def _open_reader(path: Path) -> PdfReader:
         reader = PdfReader(str(path))
     except PyPdfError as e:
         raise ValueError(f"Not a valid PDF: {path}: {e}") from e
+    except DependencyError as e:
+        raise ValueError(f"Cannot decrypt {path}: {e}") from e
     if reader.is_encrypted:
         try:
             result = reader.decrypt("")  # type: ignore[no-untyped-call]
@@ -421,6 +441,12 @@ def _open_reader(path: Path) -> PdfReader:
             raise ValueError(f"Encrypted PDF requires a password: {path}") from e
         if not result:
             raise ValueError(f"Encrypted PDF requires a password: {path}")
+    try:
+        page_count = len(reader.pages)
+    except PyPdfError as e:
+        raise ValueError(f"Not a valid PDF: {path}: {e}") from e
+    if page_count == 0:
+        raise ValueError(f"PDF has no pages: {path}")
     return reader
 
 
@@ -462,30 +488,44 @@ def _build_toc_pdf(entries: Sequence[tuple[str, int]]) -> PdfReader:
     c.setFont(*TOC_TITLE_FONT)
     c.drawString(left, height - TOC_MARGIN, TOC_TITLE)
 
-    # Entries
+    # Entries. Dots and page numbers always use the entry font; a title it cannot
+    # draw gets a font of its own.
     font_name, font_size = TOC_ENTRY_FONT
-    c.setFont(font_name, font_size)
+    undrawable: List[str] = []
 
     max_title_width = right - left - TOC_PAGE_NUMBER_GUTTER
     for y, (title, page_num) in zip(_toc_row_positions(len(entries)), entries):
+        # macOS can store "é" in a filename as "e" plus a separate accent
+        text = unicodedata.normalize("NFC", title)
+        title_font = font_for(text)
+        if title_font is None:
+            undrawable.append(title)
+            title_font = font_name
         # Truncate title if too wide
-        text = title
         while (
-            c.stringWidth(text, font_name, font_size) > max_title_width
+            c.stringWidth(text, title_font, font_size) > max_title_width
             and len(text) > 3
         ):
             text = text[:-4] + "…"
         page_str = str(page_num)
         number_x = right - c.stringWidth(page_str, font_name, font_size)
+        c.setFont(title_font, font_size)
         c.drawString(left, y, text)
+        c.setFont(font_name, font_size)
         # draw dots between end of title and page number
-        dots_start = left + c.stringWidth(text, font_name, font_size) + 6
+        dots_start = left + c.stringWidth(text, title_font, font_size) + 6
         dots_end = number_x - 6
         if dots_end > dots_start:
             dot_w = c.stringWidth(".", font_name, font_size)
             n_dots = int((dots_end - dots_start) / dot_w)
             c.drawString(dots_start, y, "." * max(0, n_dots))
         c.drawString(number_x, y, page_str)
+
+    if undrawable:
+        _warn(
+            "no installed font can draw these Table of Contents titles, so parts "
+            f"of them will show as boxes: {', '.join(undrawable)}"
+        )
 
     c.showPage()
     c.save()
@@ -539,6 +579,35 @@ def _collect_toc_entries(
     return entries
 
 
+def _is_same_file(a: Path, b: Path) -> bool:
+    """Whether two paths name one file on disk, even if spelled differently.
+
+    macOS and Windows treat ``A.pdf`` and ``a.PDF`` as the same file, and a hard
+    link gives one file two unrelated names, so comparing paths is not enough.
+    """
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False  # one of them does not exist
+
+
+def _write_atomically(writer: PdfWriter, target: Path) -> None:
+    """Write to a temporary file beside `target`, then swap it into place.
+
+    A failure halfway, such as a full disk, leaves an existing file untouched.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".pdfmerge-{uuid.uuid4().hex}.tmp")
+    try:
+        with open(temporary, "xb") as f:
+            writer.write(f)
+        if target.exists():
+            shutil.copymode(target, temporary)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def merge_pdfs(
     inputs: Sequence[InputItem],
     output: Path,
@@ -555,7 +624,7 @@ def merge_pdfs(
 
     input_paths: List[Path] = [it["path"].resolve() for it in inputs]
     output_resolved: Path = output.resolve()
-    if output_resolved in input_paths:
+    if any(p == output_resolved or _is_same_file(p, output) for p in input_paths):
         raise ValueError("Output path must be different from all input paths.")
 
     # Each input is read once and reused for both the page-count pass and the
@@ -567,6 +636,7 @@ def merge_pdfs(
         reader = readers.get(key)
         if reader is None:
             reader = _open_reader(item["path"])
+            pin_link_targets(reader)
             readers[key] = reader
         return reader
 
@@ -606,6 +676,8 @@ def merge_pdfs(
             # Append pages only; no outline for this item
             for page in reader.pages:
                 writer.add_page(page)
+            for problem in import_form_fields(reader, writer):
+                _warn(f"{item['path'].name}: {problem}")
             return
 
         # Rebuild this input's outline under a top-level label, then round-trip
@@ -613,11 +685,15 @@ def merge_pdfs(
         # /Count in a serialized document, and the rebuilt destinations only
         # resolve once they have been written out and read back.
         buf = io.BytesIO()
-        rebuild_outline_under_parent(reader, label=_item_title(item)).write(buf)
+        single, problems = rebuild_outline_under_parent(reader, label=_item_title(item))
+        for problem in problems:
+            _warn(f"{item['path'].name}: {problem}")
+        single.write(buf)
         buf.seek(0)
         rebuilt = PdfReader(buf)
         for page in rebuilt.pages:
             writer.add_page(page)
+        import_form_fields(rebuilt, writer)
         import_outline_from_reader(rebuilt, writer, page_offset=start_index)
 
     # Pre-ToC items first, in order
@@ -658,9 +734,7 @@ def merge_pdfs(
     # Mark this as our own output so a later folder scan can skip it.
     stamp_output(writer)
 
-    output_resolved.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_resolved, "wb") as f:
-        writer.write(f)
+    _write_atomically(writer, output_resolved)
 
 
 DESCRIPTION = """\
@@ -767,10 +841,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-f",
         "--force",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help=(
             "Overwrite the output if it exists (also replaces an existing file "
-            "when used with --write-manifest)."
+            "when used with --write-manifest). --no-force overrides a manifest's "
+            "'overwrite: true'."
         ),
     )
     parser.add_argument(
@@ -805,17 +880,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--toc",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help=(
             "Prepend a one-page Table of Contents with a clickable row per "
             "merged file. Off by default. The page holds a fixed number of rows "
-            f"({_toc_capacity()} on US Letter); exceeding it is an error."
+            f"({_toc_capacity()} on US Letter); exceeding it is an error. "
+            "--no-toc turns off a manifest's ToC."
         ),
     )
     parser.add_argument(
         "--toc-outline",
-        action="store_true",
-        help="Also add a top-level outline entry pointing at the ToC page. Off by default.",
+        action=argparse.BooleanOptionalAction,
+        help=(
+            "Also add a top-level outline entry pointing at the ToC page. Off by "
+            "default; has no effect without a ToC."
+        ),
     )
     parser.add_argument(
         "--pre-toc",
@@ -913,7 +992,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             pdfs = [it["path"] for it in [*from_pre_toc, *from_cli]]
             if not pdfs:
                 raise ValueError(f"No PDFs found in {here_dir}.")
-            write_manifest(target, pdfs, out_path_val, overwrite=args.force)
+            write_manifest(target, pdfs, out_path_val, overwrite=bool(args.force))
             print(f"Wrote {target} listing {len(pdfs)} PDFs. Edit it, then run:")
             print(f"  pdfmerge -m {target.name}")
             return
@@ -927,17 +1006,20 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     all_inputs: List[InputItem] = _combine_inputs(from_pre_toc, from_manifest, from_cli)
 
-    # Resolve overwrite and toc flags with precedence: CLI true overrides, else manifest
-    overwrite_final: bool = bool(
-        args.force or (manifest_res and manifest_res.get("overwrite") is True)
+    # A flag given on the command line wins, in either direction (--toc or
+    # --no-toc); otherwise the manifest decides, and the default is off.
+    def resolve(flag: bool | None, from_manifest: bool | None) -> bool:
+        return bool(from_manifest if flag is None else flag)
+
+    overwrite_final = resolve(
+        args.force, manifest_res["overwrite"] if manifest_res else None
     )
-    toc_final: bool = bool(
-        args.toc or (manifest_res and manifest_res.get("toc") is True)
+    toc_final = resolve(args.toc, manifest_res["toc"] if manifest_res else None)
+    toc_outline_final = resolve(
+        args.toc_outline, manifest_res["toc_outline"] if manifest_res else None
     )
-    # ToC outline toggle (default False). CLI true overrides; else manifest toc_outline true enables
-    toc_outline_final: bool = bool(
-        args.toc_outline or (manifest_res and manifest_res.get("toc_outline") is True)
-    )
+    if args.toc_outline and not toc_final:
+        _warn("--toc-outline has no effect without a Table of Contents; add --toc.")
 
     merge_pdfs(
         inputs=all_inputs,
@@ -958,6 +1040,7 @@ def cli() -> None:
         FileExistsError,
         ModuleNotFoundError,
         OSError,
+        PyPdfError,
     ) as e:
         print(f"pdfmerge: {e}", file=sys.stderr)
         raise SystemExit(1) from None

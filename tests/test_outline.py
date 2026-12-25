@@ -130,73 +130,37 @@ def test_outline_can_be_excluded_per_file(
     assert titles(outline_tree(PdfReader(str(out)))) == ["Section B"]
 
 
-def test_footnote_entries_are_dropped_from_the_source_outline(
+def test_every_source_bookmark_is_kept_whatever_its_title(
     tmp_path: Path, make_pdf: Callable[..., Path]
 ):
+    """Numeric and "Footnote" titles used to be dropped along with everything
+    nested under them, which lost years and chapter numbers."""
     outline = [
+        {"title": "1", "page": 0, "children": [{"title": "Detail", "page": 0}]},
         {
-            "title": "Body",
-            "page": 0,
-            "children": [
-                {"title": "1", "page": 0},
-                {"title": "[2]", "page": 0},
-                {"title": "Footnote 3", "page": 0},
-                {"title": "Real Subsection", "page": 0},
-            ],
-        }
+            "title": "2023",
+            "page": 1,
+            "children": [{"title": "Q1", "page": 1}, {"title": "Q2", "page": 2}],
+        },
+        {"title": "[2]", "page": 2},
+        {"title": "Footnotes and sources", "page": 2},
     ]
-    a = make_pdf("A", pages=1, outline=outline)
+    a = make_pdf("A", pages=3, outline=outline)
     b = make_pdf("B", pages=1)
     out = tmp_path / "merged.pdf"
 
-    merge_pdf.main(["-o", str(out), str(a), str(b)])
+    merge_pdf.main(["-o", str(out), str(b), str(a)])
 
-    body = find_node(outline_tree(PdfReader(str(out))), "Body")
-    assert body is not None
-    assert titles(body["children"]) == ["Real Subsection"]
-
-
-def test_footnote_with_children_drops_the_children_too(
-    tmp_path: Path, make_pdf: Callable[..., Path]
-):
-    """A dropped footnote's own children used to be silently reparented onto
-    the previous surviving sibling instead of being dropped with it."""
-    outline = [
-        {
-            "title": "Body",
-            "page": 0,
-            "children": [
-                {"title": "Real Subsection", "page": 0},
-                {
-                    "title": "1",
-                    "page": 0,
-                    "children": [{"title": "Detail", "page": 0}],
-                },
-                {"title": "Another Section", "page": 0},
-            ],
-        }
-    ]
-    a = make_pdf("A", pages=1, outline=outline)
-    b = make_pdf("B", pages=1)
-    out = tmp_path / "merged.pdf"
-
-    merge_pdf.main(["-o", str(out), str(a), str(b)])
-
-    tree = outline_tree(PdfReader(str(out)))
-    body = find_node(tree, "Body")
-    assert body is not None
-    assert titles(body["children"]) == ["Real Subsection", "Another Section"]
-    real_subsection = find_node(tree, "Real Subsection")
-    assert real_subsection is not None
-    assert titles(real_subsection["children"]) == []
-    assert find_node(tree, "Detail") is None
+    label = outline_tree(PdfReader(str(out)))[1]
+    assert titles(label["children"]) == ["1", "2023", "[2]", "Footnotes and sources"]
+    assert titles(label["children"][0]["children"]) == ["Detail"]
+    assert titles(label["children"][1]["children"]) == ["Q1", "Q2"]
+    assert [n["page"] for n in label["children"][1]["children"]] == [2, 3]
 
 
 def test_numeric_filename_still_gets_a_top_level_label(
     tmp_path: Path, make_pdf: Callable[..., Path]
 ):
-    """The footnote heuristic must not run again when the already-processed
-    document is imported, or a file named 12.pdf loses its label."""
     numeric = make_pdf("12", pages=1, outline=[{"title": "Intro", "page": 0}])
     b = make_pdf("B", pages=1)
     out = tmp_path / "merged.pdf"
@@ -245,9 +209,9 @@ def test_update_outline_counts_signs_a_closed_branch():
     writer = PdfWriter()
     for _ in range(3):
         writer.add_blank_page(200, 200)
-    parent = writer.add_outline_item("Parent", 0, is_open=False)
-    child = writer.add_outline_item("Child", 1, parent=parent, is_open=True)
-    writer.add_outline_item("Grandchild", 2, parent=child)
+    parent = writer.add_outline_item(title="Parent", page_number=0, is_open=False)
+    child = writer.add_outline_item(title="Child", page_number=1, parent=parent, is_open=True)
+    writer.add_outline_item(title="Grandchild", page_number=2, parent=child)
 
     update_outline_counts(writer)
 

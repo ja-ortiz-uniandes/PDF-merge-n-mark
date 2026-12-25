@@ -16,7 +16,7 @@ uv run mypy .                                        # type check (must stay cle
 uv tool install --editable . --force                 # refresh the global `pdfmerge`
 ```
 
-There is no lint config. `main.py` is a leftover `uv init` stub, not an entry point.
+There is no lint config. `main.py` just calls `merge_pdf.cli`.
 
 Outstanding work lives in `TODO.md`, not here.
 
@@ -32,21 +32,25 @@ To smoke-test against real files, copy `manifest.yml.template` to a `manifest.ym
 
 Single-purpose CLI: merge N PDFs into one, adding a generated Table of Contents page and a nested outline (bookmarks) that preserves each input's own outline.
 
-Two modules:
+Modules:
 
 - `merge_pdf.py` - CLI parsing, manifest loading, page layout/ordering, ToC page generation and link annotations, final write.
 - `pdf_combine/marking.py` - stamps merged output with a private `/PDFMergeNMark` Info-dictionary key plus a `pdfmerge <version>` `/Producer`, and detects it again (`is_our_output`). This exists because a merged PDF is otherwise indistinguishable from a source PDF, so a second `--here` run in the same folder would swallow the first run's output. **Only folder scans consult it**: `find_pdfs` filters, everything named explicitly does not. `is_our_output` swallows read errors and answers False, so an unreadable file stays in the list and fails loudly at merge time instead of vanishing from the scan.
 - `pdf_combine/updates.py` - the "newer release available" notice. Called from `cli()`'s `finally`, so it runs after the work and cannot delay or fail a merge. Every path is silent on error, results are cached for a day under `%LOCALAPPDATA%\pdfmerge`, it only prints to a terminal, and it never self-upgrades (Windows locks the running `pdfmerge.exe`). `check_for_update` takes injectable `now`/`fetch`/`cache_file` so tests never touch the network. Needs the repo to be **public** - the releases API 404s otherwise, which the code treats as "no update".
 - `pdf_combine/naming.py` - filename ordering. `sort_like_explorer` borrows `StrCmpLogicalW` from `shlwapi.dll` via `ctypes`, the same function Explorer uses for its Name column, so `--here` merges in the order the user sees in the folder. A natural-sort fallback covers non-Windows.
-- `pdf_combine/processing.py` - **all** outline handling: destination/fit resolution, footnote filtering, per-input rebuilding (`rebuild_outline_under_parent`), re-importing into the master document (`import_outline_from_reader`), and `/Count` recalculation (`update_outline_counts`). `merge_pdf.py` must not grow its own copy of any of this; an earlier fork of these helpers silently diverged and discarded the collapsed-state handling.
+- `pdf_combine/processing.py` - **all** outline handling: destination/fit resolution, per-input rebuilding (`rebuild_outline_under_parent`), re-importing into the master document (`import_outline_from_reader`), and `/Count` recalculation (`update_outline_counts`). `merge_pdf.py` must not grow its own copy of any of this; an earlier fork of these helpers silently diverged and discarded the collapsed-state handling.
+
+- `pdf_combine/links.py` - `pin_link_targets` rewrites named and page-number link targets as direct page references on the freshly opened reader. pypdf keeps only the first definition of a destination name, so without this a link in one input jumps into another input that uses the same name.
+- `pdf_combine/forms.py` - `import_form_fields` registers an input's form fields in the writer, since `add_page` copies the boxes but not `/AcroForm`. It must run **after** the input's pages are added, and once per hop of the round-trip below. Name clashes are renamed; signatures are cleared with a warning.
+- `pdf_combine/fonts.py` - picks a font per ToC title. The installed-font list covers Windows, macOS and Linux; East Asian text falls back to non-embedded standard fonts.
 
 ### Merge pipeline (`merge_pdfs` in `merge_pdf.py`)
 
 1. Inputs are split into `pre_tocs` (`pre_toc: true`) and `normals`.
-2. If ToC is on, `_collect_toc_entries` opens every input **up front** just to count pages, so ToC page numbers are known before any page is written. Pre-ToC entries number from 1; normal entries are offset by `pre_toc pages + 1 ToC page`. Readers are cached per path (`reader_for`) and reused by the merge pass.
+2. Each input is opened by `_open_reader` (which rejects encrypted and zero-page files) and passed through `pin_link_targets`. If ToC is on, `_collect_toc_entries` opens every input **up front** just to count pages, so ToC page numbers are known before any page is written. Pre-ToC entries number from 1; normal entries are offset by `pre_toc pages + 1 ToC page`. Readers are cached per path (`reader_for`) and reused by the merge pass.
 3. Each input is passed through `rebuild_outline_under_parent`, which returns an in-memory `PdfWriter` holding that file's pages plus its original outline re-parented under one top-level label. That writer is serialized to a `BytesIO`, re-read as a `PdfReader`, and only then are its pages appended to the master writer and its outline re-imported (`import_outline_from_reader`) with a page offset. **Do not "optimize" this round-trip away**: it is what makes the rebuilt destinations resolvable, and pypdf strips its internal `/%is_open%` marker on write, so collapsed state only crosses the boundary as the sign of `/Count`.
 4. The ToC page is generated with `reportlab` (`_build_toc_pdf`) and inserted after pre-ToC items. `_build_toc_pdf` and `_add_toc_links` both lay rows out via `_toc_row_positions`, driven by the module-level `TOC_*` constants - keep it that way, or the clickable rectangles drift off the text. `_toc_capacity` bounds the single page; overflowing it raises rather than silently dropping entries.
-5. `update_outline_counts` runs once on the master writer at the end, restating `/Count` across the whole tree so viewers honour the collapsed state.
+5. `update_outline_counts` runs once on the master writer at the end, restating `/Count` across the whole tree so viewers honour the collapsed state. `_write_atomically` then writes a temporary file and swaps it in, so a failure never damages an existing output.
 
 ### Outline handling
 
@@ -55,13 +59,15 @@ Everything lives in `pdf_combine/processing.py`. Two facts about pypdf drive its
 - `BooleanObject` does not implement `__bool__`, so `bool(BooleanObject(False))` is `True`. The `/%is_open%` marker must be compared by value (`is_outline_node_open`), never passed to `bool()`. pypdf's own tree code carries the same warning.
 - `/%is_open%` is dropped when a document is serialized, so open/closed state survives only through the sign of `/Count`, which `update_outline_counts` recomputes. A collapsed node's `|/Count|` counts everything that would become visible on reopening - direct children plus the visible descendants of any child that is itself open, per PDF 32000-1 §12.3.3.
 
-`import_outline_from_reader` defaults `skip_footnotes=False` while `rebuild_outline_under_parent` uses `True`. Re-running the footnote heuristic on an already-processed document would drop top-level labels that merely look numeric (a file named `12.pdf`).
+Every source bookmark is kept, whatever its title. An earlier version dropped numeric and "Footnote" titles as footnote noise; it could not tell a footnote from a year or a chapter number, so do not bring that filter back.
+
+A bookmark with no page target keeps its original `/A` action (a website, another file) or, having none, stays without a target. It must not fall back to page 0.
 
 Supported destination forms, in resolution order: `/Dest` (named or array), `/A` GoTo action with `/D`, explicit `/Type` + `/Page` dict, bare `/Page`. Fit types `/Fit`, `/FitB`, `/FitH`, `/FitBH`, `/FitV`, `/FitBV`, `/XYZ`, `/FitR` are preserved with their argument arity normalized.
 
 ### Options and precedence
 
-Options can come from CLI flags or from a manifest (`.json`, `.yml`, `.yaml`); CLI wins. The manifest accepts two shapes: a bare list of file entries, or an object with `output`/`out`, `overwrite`, `toc` (bool or `{enabled|include, outline}`) and a `files` (or `inputs`) list. Manifest paths are resolved relative to the manifest's own directory; CLI paths relative to the cwd.
+Options can come from CLI flags or from a manifest (`.json`, `.yml`, `.yaml`); CLI wins in both directions (`--toc` / `--no-toc`), so the boolean flags default to `None`, meaning "not stated". Manifest booleans go through `_manifest_bool`, which rejects quoted values. The manifest accepts two shapes: a bare list of file entries, or an object with `output`/`out`, `overwrite`, `toc` (bool or `{enabled|include, outline}`) and a `files` (or `inputs`) list. Manifest paths are resolved relative to the manifest's own directory; CLI paths relative to the cwd.
 
 Per-file keys: `file`, `label` (alias `bookmark`), `pre_toc`, `toc`, `outline`. Legacy aliases `in_toc`/`toc_exclude` and `in_outline`/`outline_exclude` are still accepted. Defaults: `label` = filename stem, `outline` = true, `toc` = true except when `pre_toc` is true (then false). Custom labels are manifest-only; CLI merges always use the filename stem.
 
