@@ -1,8 +1,7 @@
 """Tell the user when a newer release exists.
 
-Deliberately passive: it prints a notice and the command to run. It never
-upgrades by itself - on Windows the running `pdfmerge.exe` is locked, so a
-self-upgrade would fail halfway - and it never blocks or delays a merge.
+This module only finds out and prints a notice; installing is self_update.py's
+job, passed in as `auto`. Both happen after the work, so neither delays a merge.
 
 Every failure mode is silent. Being offline, behind a proxy, or rate-limited
 must never turn a working merge into an error.
@@ -20,10 +19,10 @@ from typing import Any, Callable
 
 from pdf_combine.marking import installed_version
 
-RELEASES_API = (
-    "https://api.github.com/repos/ja-ortiz-uniandes/PDF-merge-n-mark/releases/latest"
-)
-UPGRADE_COMMAND = "uv tool upgrade pdf-merge-n-mark"
+REPOSITORY = "ja-ortiz-uniandes/PDF-merge-n-mark"
+REPOSITORY_URL = f"https://github.com/{REPOSITORY}"
+RELEASES_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
+UPGRADE_COMMAND = "pdfmerge --update"
 CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 NETWORK_TIMEOUT_SECONDS = 2.0
 OPT_OUT_ENV = "PDFMERGE_NO_UPDATE_CHECK"
@@ -137,8 +136,13 @@ def notice(latest: str, current: str) -> str:
     )
 
 
-def notify_if_outdated(stream: Any = None) -> None:
-    """Print an update notice on stderr, if one is warranted.
+def notify_if_outdated(
+    stream: Any = None, *, auto: Callable[[str, str, Any], bool] | None = None
+) -> None:
+    """Install a newer release through `auto`, or print a notice about it.
+
+    `auto` gets the new tag, the current version and the stream, and returns
+    whether it dealt with the update. If not, the notice is printed.
 
     Skipped when the user opted out, and when stderr is not a terminal, so
     scripts and CI logs stay clean.
@@ -151,7 +155,7 @@ def notify_if_outdated(stream: Any = None) -> None:
             return
         current = installed_version()
         latest = check_for_update(current)
-        if latest:
+        if latest and not (auto and auto(latest, current, out)):
             print(notice(latest, current), file=out)
     except Exception:
         pass  # an update check must never affect the exit status

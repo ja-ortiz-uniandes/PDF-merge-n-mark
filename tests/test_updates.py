@@ -110,7 +110,7 @@ def test_unknown_version_skips_the_check(tmp_path: Path):
 def test_notice_names_the_versions_and_the_command():
     text = notice("v1.3.0", "1.2.0")
     assert "1.3.0" in text and "1.2.0" in text
-    assert "uv tool upgrade pdf-merge-n-mark" in text
+    assert "pdfmerge --update" in text
     assert "PDFMERGE_NO_UPDATE_CHECK" in text
 
 
@@ -175,7 +175,7 @@ def test_every_invocation_gets_the_check(
 
     monkeypatch.chdir(tmp_path)
     calls: list[int] = []
-    monkeypatch.setattr(merge_pdf, "notify_if_outdated", lambda *a: calls.append(1))
+    monkeypatch.setattr(merge_pdf, "notify_if_outdated", lambda **k: calls.append(1))
     monkeypatch.setattr("sys.argv", ["pdfmerge", *argv])
 
     with pytest.raises(SystemExit) as excinfo:
@@ -195,7 +195,7 @@ def test_successful_run_gets_the_check(
     b = make_pdf("B", pages=1)
     monkeypatch.chdir(tmp_path)
     calls: list[int] = []
-    monkeypatch.setattr(merge_pdf, "notify_if_outdated", lambda *a: calls.append(1))
+    monkeypatch.setattr(merge_pdf, "notify_if_outdated", lambda **k: calls.append(1))
     monkeypatch.setattr("sys.argv", ["pdfmerge", "-o", "out.pdf", str(a), str(b)])
 
     merge_pdf.cli()  # exits normally, no SystemExit
@@ -240,3 +240,17 @@ def test_notify_never_raises(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(updates, "check_for_update", explode)
 
     notify_if_outdated(_Tty())  # must not raise
+
+
+@pytest.mark.parametrize("handled", [True, False])
+def test_notice_is_shown_only_if_not_updated_automatically(
+    monkeypatch: pytest.MonkeyPatch, handled: bool
+):
+    monkeypatch.delenv(updates.OPT_OUT_ENV, raising=False)
+    monkeypatch.setattr(updates, "installed_version", lambda: "1.2.0")
+    monkeypatch.setattr(updates, "check_for_update", lambda current, **k: "v1.3.0")
+    stream = _Tty()
+
+    notify_if_outdated(stream, auto=lambda latest, current, out: handled)
+
+    assert ("is available" in stream.getvalue()) is not handled

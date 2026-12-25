@@ -1,16 +1,19 @@
 [project]
 name = "pdf-merge-n-mark"
-version = "1.3.0"
+version = "1.4.0"
 description = "Merge PDFs into one document with a linked Table of Contents and a preserved, nested outline"
 readme = "README.md"
 requires-python = ">=3.13"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
+    # Exact versions: these produce the output, and a manifest that records a
+    # pdfmerge version has to give the same result later (pdf_combine/pinning.py).
+    "pypdf[crypto]==7.4.2", # crypto: AES-encrypted input
+    "pyyaml==6.0.5",
+    "reportlab==5.2.0",
+    # Not involved in the output, so left free to pick up security fixes.
     "pillow>=13.0.0", # used by reportlab; older releases have known vulnerabilities
-    "pypdf[crypto]>=7.4.2", # crypto: AES-encrypted input
-    "pyyaml>=6.0.2",
-    "reportlab>=4.4.3",
 ]
 
 [project.scripts]

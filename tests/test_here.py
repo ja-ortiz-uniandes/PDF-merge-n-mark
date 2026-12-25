@@ -339,6 +339,7 @@ def test_help_documents_every_manifest_key():
         "bookmark",
         "pre_toc",
         "outline",
+        "pdfmerge_version",
     ):
         assert key in text, f"manifest key {key} missing from --help"
     assert "examples" in text

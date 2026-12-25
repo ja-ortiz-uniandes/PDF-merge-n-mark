@@ -42,18 +42,31 @@ Every example below can also be run without installing, as
 
 ### Updating
 
-`pdfmerge` checks GitHub for a newer release at most once a day and, if it
-finds one, prints a notice after the merge:
+`pdfmerge` updates itself. It looks for a newer release on GitHub at most once a
+day and installs it after your merge has finished.
 
-```text
-pdfmerge 1.3.0 is available (you have 1.2.0).
-  Update with: uv tool upgrade pdf-merge-n-mark
-  Silence this with PDFMERGE_NO_UPDATE_CHECK=1
+```pwsh
+pdfmerge --auto-update off   # stop updating automatically (remembered)
+pdfmerge --auto-update on    # start again
+pdfmerge --update            # update right now
 ```
 
-It never upgrades on its own, never blocks the merge, and never changes the
-exit status. The check is skipped entirely when output is piped, so scripts and
-CI logs stay clean, and pre-releases never trigger it.
+With automatic updates off, you get a notice when a newer release exists. Set
+`PDFMERGE_NO_UPDATE_CHECK=1` to stop looking for releases altogether.
+
+This works for anything installed with `uv tool install`. If `pdfmerge` runs from
+a project folder (`--editable`), the new code is downloaded into that folder with
+`git`. That only happens automatically while the folder is on the `main`
+branch and has no changes of yours; otherwise you get the notice. On Windows the
+last step opens a new window for a moment, because Windows cannot replace a
+program while it is running.
+
+Versions before 1.4.0 cannot update themselves. To move up from one of those, run
+`git pull` and then `uv tool install --editable . --force` in the project folder.
+
+Updating never delays a merge and never changes the exit status. It is skipped
+entirely when output is piped, so scripts and CI are not affected, and
+pre-releases are never installed.
 
 ## Quick Start
 
@@ -297,6 +310,33 @@ True/false values must not be quoted: `toc: "false"` is an error, not a "no".
   - Object: `{ enabled?: bool, include?: bool, outline?: bool }`.
     - `enabled` or `include` turns ToC on/off. If the object is provided with neither, ToC is treated as enabled.
     - `outline` adds a top-level outline entry for the ToC page (defaults to `false`).
+
+- `pdfmerge_version` (string): The version to merge with; see below.
+
+### Getting the same result later
+
+`pdfmerge` updates itself, so a manifest records which version it was made with.
+The first successful merge adds one line and leaves the rest of the file as it is:
+
+```yaml
+pdfmerge_version: "1.4.0" # added automatically
+```
+
+From then on that version does the merge, even after `pdfmerge` has been updated.
+The recorded version is downloaded when needed (this takes `uv`, and internet the
+first time) and does not replace the installed one.
+
+- To move a manifest to the installed version, run
+  `pdfmerge -m manifest.yml --upgrade-manifest`. Until then it does not get newer
+  bug fixes either.
+- To always use the installed version, write `pdfmerge_version: latest`.
+- A list-style manifest has no place for the version. Put the list under `files:`.
+- Only versions from 1.4.0 can be recorded.
+
+The version does not cover the input PDFs: if one of those changes, so does the
+result. ToC titles in non-Western alphabets depend on the fonts installed on the
+computer. On another computer the file may also be compressed differently, which
+changes its bytes but not its content.
 
 ## Behavior & Details
 

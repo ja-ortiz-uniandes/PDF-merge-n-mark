@@ -11,7 +11,7 @@ import sys
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterable, List, Sequence, TypedDict
+from typing import Any, BinaryIO, Callable, Iterable, List, Sequence, TypedDict
 
 import yaml  # type: ignore[import-not-found]
 from pypdf import PdfReader, PdfWriter
@@ -23,6 +23,8 @@ from pdf_combine.forms import import_form_fields
 from pdf_combine.links import pin_link_targets
 from pdf_combine.marking import installed_version, is_our_output, stamp_output
 from pdf_combine.naming import sort_like_explorer
+from pdf_combine import pinning
+from pdf_combine.self_update import auto_update, set_auto_update, update
 from pdf_combine.updates import notify_if_outdated
 from pdf_combine.processing import (
     import_outline_from_reader,
@@ -71,6 +73,8 @@ class ManifestResult(TypedDict):
     overwrite: bool | None
     toc: bool | None
     toc_outline: bool | None
+    version: str | None  # pdfmerge version the manifest records
+    has_options: bool  # object-style, so there is a place to record a version
 
 
 def _normalize_paths(
@@ -148,6 +152,7 @@ def _load_manifest(path: Path) -> ManifestResult:
     manifest_overwrite: bool | None = None
     manifest_toc: bool | None = None
     manifest_toc_outline: bool | None = None
+    manifest_version: str | None = None
 
     # Accept two shapes:
     # 1) List[files]
@@ -157,6 +162,7 @@ def _load_manifest(path: Path) -> ManifestResult:
         files_data = data
     elif isinstance(data, dict):
         # Options
+        manifest_version = pinning.read_version(data)
         out_str = data.get("output") or data.get("out")
         if isinstance(out_str, str):
             manifest_output = _normalize_paths([out_str], base=base_dir)[0]
@@ -249,6 +255,8 @@ def _load_manifest(path: Path) -> ManifestResult:
         "overwrite": manifest_overwrite,
         "toc": manifest_toc,
         "toc_outline": manifest_toc_outline,
+        "version": manifest_version,
+        "has_options": isinstance(data, dict),
     }
 
 
@@ -363,6 +371,9 @@ def build_manifest_text(pdfs: Sequence[Path], output: Path, target: Path) -> str
 
     base = target.parent
     lines = [MANIFEST_HEADER.format(name=target.name)]
+    version = installed_version()
+    if version != "unknown":
+        lines.append(f'{pinning.KEY}: "{version}" # keeps the result the same later')
     lines.append(f"output: {quote(_manifest_path_value(output, base))}")
     lines.append("overwrite: false")
     lines.append("toc: false # or: toc: {enabled: true, outline: true}")
@@ -591,7 +602,7 @@ def _is_same_file(a: Path, b: Path) -> bool:
         return False  # one of them does not exist
 
 
-def _write_atomically(writer: PdfWriter, target: Path) -> None:
+def _write_atomically(write: Callable[[BinaryIO], Any], target: Path) -> None:
     """Write to a temporary file beside `target`, then swap it into place.
 
     A failure halfway, such as a full disk, leaves an existing file untouched.
@@ -600,7 +611,7 @@ def _write_atomically(writer: PdfWriter, target: Path) -> None:
     temporary = target.with_name(f".pdfmerge-{uuid.uuid4().hex}.tmp")
     try:
         with open(temporary, "xb") as f:
-            writer.write(f)
+            write(f)
         if target.exists():
             shutil.copymode(target, temporary)
         os.replace(temporary, target)
@@ -734,7 +745,31 @@ def merge_pdfs(
     # Mark this as our own output so a later folder scan can skip it.
     stamp_output(writer)
 
-    _write_atomically(writer, output_resolved)
+    _write_atomically(writer.write, output_resolved)
+
+
+def _record_version(manifest: Path, version: str, has_options: bool) -> None:
+    """Note in the manifest which version merged it, so it can be repeated.
+
+    Runs after a successful merge, so a problem here is only a warning.
+    """
+    if version == "unknown":
+        return
+    if not has_options:
+        _warn(
+            f"{manifest.name} is a plain list, so there is nowhere to record the "
+            "pdfmerge version, and a later version may give a different result. Put "
+            "the list under 'files:' to have it recorded."
+        )
+        return
+    target = manifest.resolve()
+    try:
+        content = pinning.updated_manifest(target, version)
+        _write_atomically(lambda f: f.write(content), target)
+    except (OSError, ValueError) as e:
+        _warn(f"could not record the pdfmerge version in {manifest.name}: {e}")
+        return
+    print(f"Recorded pdfmerge {version} in {manifest.name}, to repeat this result.")
 
 
 DESCRIPTION = """\
@@ -757,6 +792,10 @@ manifest keys (.json, .yml, .yaml)
     output, out    output PDF path
     overwrite      replace the output if it exists (same as -f)
     toc            true/false, or {enabled|include: bool, outline: bool}
+    pdfmerge_version
+                   version to merge with, so the result stays the same after an
+                   update. Added by the first merge. "latest" always uses the
+                   installed version. See --upgrade-manifest
 
   per file:
     file           path to the PDF (required)
@@ -768,10 +807,10 @@ manifest keys (.json, .yml, .yaml)
     outline        give this file an outline entry  (default: true)
 
 environment
-  PDFMERGE_NO_UPDATE_CHECK   set to any value to silence the notice shown when
-                             a newer release exists. The check runs at most
-                             once a day, only on a terminal, after the merge,
-                             and never changes the exit status.
+  PDFMERGE_NO_UPDATE_CHECK   set to any value to stop looking for newer
+                             releases, which also stops automatic updates. The
+                             check runs at most once a day, only on a terminal,
+                             after the merge, and never changes the exit status.
 
 examples
   Merge everything in this folder, in Explorer's order, no ToC:
@@ -812,6 +851,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"pdfmerge {installed_version()}",
         help="Show the installed version and exit.",
+    )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help=(
+            "Update pdfmerge to the latest release now and exit. Works however it "
+            "was installed with uv. Use it on its own, without other options."
+        ),
+    )
+    parser.add_argument(
+        "--auto-update",
+        choices=["on", "off"],
+        help=(
+            "Turn automatic updates on or off for good and exit. On by default: a "
+            "newer release is installed after a run on a terminal, never while "
+            "merging and never in scripts. Use it on its own."
+        ),
     )
     parser.add_argument(
         "--here",
@@ -855,6 +911,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Read the file list and options from a manifest (.json, .yml, "
             ".yaml). See 'manifest keys' below. CLI flags override it."
+        ),
+    )
+    parser.add_argument(
+        "--upgrade-manifest",
+        action="store_true",
+        help=(
+            "With -m: merge with the installed version instead of the one the "
+            "manifest records, and record the installed version from now on."
         ),
     )
     parser.add_argument(
@@ -928,6 +992,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.update or args.auto_update:
+        if sum(bool(value) for value in vars(args).values()) > 1:
+            raise ValueError(
+                "--update and --auto-update cannot be combined with other options "
+                "or files."
+            )
+        if args.update:
+            update()
+        else:
+            set_auto_update(args.auto_update == "on")
+        return
+
     if not (args.here or args.manifest or args.inputs or args.pre_toc):
         parser.print_help()
         raise SystemExit(1)
@@ -937,6 +1013,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             "--here merges the whole folder, so it cannot be combined with "
             "-m/--manifest or with file arguments."
         )
+    if args.upgrade_manifest and not args.manifest:
+        raise ValueError("--upgrade-manifest is only available together with -m.")
     if args.write_manifest and args.here is None:
         raise ValueError("--write-manifest is only available together with --here.")
 
@@ -949,6 +1027,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     manifest_res: ManifestResult | None = (
         _load_manifest(Path(args.manifest)) if args.manifest else None
     )
+    current = installed_version()
+    recorded = manifest_res["version"] if manifest_res else None
+    if recorded not in (None, pinning.LATEST, current) and not args.upgrade_manifest:
+        assert recorded is not None
+        print(
+            f"Using pdfmerge {recorded}, which {Path(args.manifest).name} records "
+            f"(installed: {current}). Switch with --upgrade-manifest.",
+            file=sys.stderr,
+            flush=True,
+        )
+        status = pinning.run_recorded_version(
+            recorded, sys.argv[1:] if argv is None else argv
+        )
+        if status != 0:
+            raise SystemExit(status)
+        return
     from_manifest: List[InputItem] = manifest_res["items"] if manifest_res else []
     from_cli: List[InputItem] = _inputs_from_cli(args.inputs)
     from_pre_toc: List[InputItem] = _inputs_from_cli(
@@ -1029,6 +1123,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         toc_outline=toc_outline_final,
     )
 
+    if manifest_res and recorded != pinning.LATEST:
+        if current != "unknown" and not pinning.is_exact_release(current):
+            _warn(
+                f"this copy of pdfmerge differs from the released {current}, so the "
+                "release may give a different result."
+            )
+        if recorded != current:
+            _record_version(Path(args.manifest), current, manifest_res["has_options"])
+
 
 def cli() -> None:
     """Console-script entry point: report failures as messages, not tracebacks."""
@@ -1045,11 +1148,14 @@ def cli() -> None:
         print(f"pdfmerge: {e}", file=sys.stderr)
         raise SystemExit(1) from None
     finally:
-        # In `finally`, so every invocation gets the notice: a successful merge,
+        # In `finally`, so every other invocation gets the notice: a successful merge,
         # a failed one, --help, --version, and a bare run. Placing it after the
         # work rather than before means a cold cache never delays the merge
         # itself - the output is already written by the time we look.
-        notify_if_outdated()
+        # Not after the update commands: one has just updated, and turning
+        # automatic updates off must not trigger one.
+        if not any(a.startswith(("--update", "--auto-update")) for a in sys.argv[1:]):
+            notify_if_outdated(auto=auto_update)
 
 
 if __name__ == "__main__":
